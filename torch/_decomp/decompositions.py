@@ -2137,6 +2137,36 @@ def _fused_rms_norm_backward(
     )
 
 
+def _batch_norm_cpu_fast_memory_format(input: Tensor) -> torch.memory_format | None:
+    for memory_format in (
+        torch.contiguous_format,
+        torch.channels_last_3d,
+        torch.channels_last,
+    ):
+        if input.is_contiguous(memory_format=memory_format):
+            return memory_format
+    return None
+
+
+def _batch_norm_cpu_output(
+    output: Tensor, dtype: torch.dtype, memory_format: torch.memory_format
+) -> Tensor:
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+    if memory_format == torch.contiguous_format:
+        strides = utils.make_contiguous_strides_for(output.shape)
+    else:
+        strides = utils.make_channels_last_strides_for(output.shape)
+    # Contiguity alone ignores singleton strides, but the CPU kernel returns
+    # freshly allocated strides even for those dimensions.
+    if all(
+        statically_known_true(actual == expected)
+        for actual, expected in zip(output.stride(), strides)
+    ):
+        return output.to(dtype=dtype)
+    return output.to(dtype=dtype, memory_format=memory_format, copy=True)
+
+
 def native_batch_norm_helper(
     input: Tensor,
     weight: Tensor | None,
@@ -2148,6 +2178,18 @@ def native_batch_norm_helper(
     eps: float,
     functional: bool,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]:
+    memory_format = None
+    if input.device.type == "cpu":
+        # Match batch_norm_cpu's allocation using the original statistics and
+        # affine parameters, before the decomposition reshapes or copies them.
+        if all(
+            tensor is None or tensor.is_contiguous()
+            for tensor in (weight, bias, running_mean, running_var)
+        ):
+            memory_format = _batch_norm_cpu_fast_memory_format(input)
+        if memory_format is None:
+            memory_format = suggest_memory_format(input)
+
     reduction_dims = [0] + list(range(2, input.dim()))
     computation_dtype = utils.get_computation_dtype(input.dtype)
     new_running_mean = running_mean
@@ -2213,8 +2255,12 @@ def native_batch_norm_helper(
     if input.device.type == "cpu":
         save_mean = save_mean.to(dtype=input.dtype)
         save_rstd = save_rstd.to(dtype=input.dtype)
+    if memory_format is None:
+        output = output.to(dtype=input.dtype)
+    else:
+        output = _batch_norm_cpu_output(output, input.dtype, memory_format)
     return (
-        output.to(dtype=input.dtype),
+        output,
         save_mean,
         save_rstd,
         new_running_mean,
@@ -2762,8 +2808,22 @@ def native_batch_norm_backward(
     grad_weight = dot_p * invstd if output_mask[1] else None
     grad_bias = grad_output_sum if output_mask[2] else None
 
+    if grad_input is not None and input.device.type == "cpu":
+        # The fast kernel requires contiguous input and grad_out with the
+        # same suggested format; the fallback uses the input's suggestion.
+        memory_format = suggest_memory_format(input)
+        if (
+            memory_format == suggest_memory_format(grad_out)
+            and _batch_norm_cpu_fast_memory_format(grad_out) is not None
+        ):
+            fast_format = _batch_norm_cpu_fast_memory_format(input)
+            if fast_format is not None:
+                memory_format = fast_format
+        grad_input = _batch_norm_cpu_output(grad_input, input_dtype, memory_format)
+    else:
+        grad_input = _maybe_cast(grad_input, input_dtype)
     return (
-        _maybe_cast(grad_input, input_dtype),
+        grad_input,
         _maybe_cast(grad_weight, weight_dtype),
         _maybe_cast(grad_bias, weight_dtype),
     )

@@ -4008,6 +4008,75 @@ class TestFakeTensorConstHandling(TestCase):
             m.eval()
             out = m(torch.randn([2, 10, 8, 8]))
 
+    def test_fake_tensor_batch_norm_cpu_strides(self):
+        aten = torch.ops.aten
+        channels_last = torch.channels_last
+        inputs = {
+            "transposed": torch.rand(2, 3, 4).transpose(1, 2),
+            "contiguous": torch.rand(2, 3, 4, 5),
+            "channels_last": torch.rand(2, 3, 4, 5).to(memory_format=channels_last),
+            "channels_last_3d": torch.rand(2, 3, 4, 5, 6).to(
+                memory_format=torch.channels_last_3d
+            ),
+            "single_channel": torch.rand(2, 1, 4, 5).to(memory_format=channels_last),
+            "single_spatial": torch.rand(2, 3, 1, 1).to(memory_format=channels_last),
+        }
+        for layout, x in inputs.items():
+            for training in (False, True):
+                for strided_params in (False, True):
+                    with self.subTest(
+                        layout=layout, training=training, strided_params=strided_params
+                    ):
+                        channels = x.shape[1]
+                        step = 2 if strided_params else 1
+                        weight = torch.ones(channels * step)[::step]
+                        bias = torch.zeros_like(weight)
+                        mean = torch.zeros(channels * step)[::step]
+                        var = torch.ones(channels * step)[::step]
+                        args = (x, weight, bias, mean, var, training, 0.1, 1e-5)
+                        output, save_mean, save_invstd = aten.native_batch_norm.default(
+                            *args
+                        )
+                        for grad_out in (torch.rand_like(x), torch.rand(x.shape)):
+                            backward_args = (
+                                grad_out,
+                                x,
+                                weight,
+                                mean,
+                                var,
+                                save_mean,
+                                save_invstd,
+                                training,
+                                1e-5,
+                                [True, False, False],
+                            )
+                            grad_input = aten.native_batch_norm_backward.default(
+                                *backward_args
+                            )[0]
+                            with FakeTensorMode() as mode:
+                                fake_args = pytree.tree_map_only(
+                                    torch.Tensor, mode.from_tensor, args
+                                )
+                                fake_backward_args = pytree.tree_map_only(
+                                    torch.Tensor, mode.from_tensor, backward_args
+                                )
+                                fake_output = aten.native_batch_norm.default(
+                                    *fake_args
+                                )[0]
+                                legit_output = aten._native_batch_norm_legit.default(
+                                    *fake_args
+                                )[0]
+                                fake_grad_input = (
+                                    aten.native_batch_norm_backward.default(
+                                        *fake_backward_args
+                                    )[0]
+                                )
+                                self.assertEqual(output.stride(), fake_output.stride())
+                                self.assertEqual(output.stride(), legit_output.stride())
+                                self.assertEqual(
+                                    grad_input.stride(), fake_grad_input.stride()
+                                )
+
     def test_shared_storage_invalidation(self):
         with FakeTensorMode():
             x = torch.tensor([1.0])
